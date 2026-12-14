@@ -24,6 +24,7 @@ import java.util.HashMap;
 import java.util.Map;
 
 import okhttp3.OkHttpClient;
+import xyz.doikki.videoplayer.adfilter.AdFilterCallFactory;
 
 public final class ExoMediaSourceHelper {
     public static final String HEADER_FORMAT = "TVBox-Format";
@@ -212,7 +213,9 @@ public final class ExoMediaSourceHelper {
     private OkHttpDataSource.Factory getHttpDataSourceFactory() {
         if (mHttpDataSourceFactory == null) {
             OkHttpClient client = mClient != null ? mClient : new OkHttpClient.Builder().build();
-            mHttpDataSourceFactory = new OkHttpDataSource.Factory(client);
+            // Wrap with the HLS ad filter (heuristics + PCR clock detection).
+            // Filtering is enabled by default; toggled via AdFilterConfig.setEnabled().
+            mHttpDataSourceFactory = new OkHttpDataSource.Factory(AdFilterCallFactory.wrap(client));
         }
         return mHttpDataSourceFactory;
     }

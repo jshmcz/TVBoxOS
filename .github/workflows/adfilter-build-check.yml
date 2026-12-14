@@ -1,0 +1,94 @@
+name: AdFilter Build Check
+
+on:
+  push:
+    branches: [adfilter-port]
+  workflow_dispatch:
+
+jobs:
+  core-check:
+    name: Core filter logic (javac + self-test)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Download pinned OkHttp 3.12 for compile
+        run: |
+          mkdir -p .verify/lib
+          curl -fsSL -o .verify/lib/okhttp.jar https://repo1.maven.org/maven2/com/squareup/okhttp3/okhttp/3.12.11/okhttp-3.12.11.jar
+          curl -fsSL -o .verify/lib/okio.jar https://repo1.maven.org/maven2/com/squareup/okio/okio/1.15.0/okio-1.15.0.jar
+
+      - name: Android Log stub
+        run: |
+          mkdir -p .verify/src/android/util
+          cat > .verify/src/android/util/Log.java <<'EOF'
+          package android.util;
+          public final class Log {
+            public static int d(String t, String m) { return 0; }
+            public static int i(String t, String m) { return 0; }
+            public static int e(String t, String m) { return 0; }
+          }
+          EOF
+
+      - name: Compile all filter classes + self-test and run
+        run: |
+          SRC=player/src/main/java/xyz/doikki/videoplayer/adfilter
+          TST=player/src/test/java/xyz/doikki/videoplayer/adfilter
+          mkdir -p .verify/classes
+          javac -d .verify/classes \
+            .verify/src/android/util/Log.java \
+            "$SRC"/*.java "$TST"/AdFilterSelfTest.java \
+            -cp ".verify/lib/okhttp.jar:.verify/lib/okio.jar"
+          java -cp ".verify/classes:.verify/lib/okhttp.jar:.verify/lib/okio.jar" \
+            xyz.doikki.videoplayer.adfilter.AdFilterSelfTest
+
+  gradle-check:
+    name: Full assemble (JDK 11, java64Release)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 11 (AGP 7.2.2 / Gradle 7.5)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '11'
+
+      # API 33 is preinstalled on ubuntu-latest; no setup-android action needed
+      # (setup-android@v3 is broken on modern cmdline-tools).
+
+      - name: Inject signing (repo test keystore, same as upstream workflow)
+        run: |
+          signingConfigs='ICAgIHNpZ25pbmdDb25maWdzIHtcCiAgICAgICAgaWYgKHByb2plY3QuaGFzUHJvcGVydHkoIlJFTEVBU0VfU1RPUkVfRklMRSIpKSB7XAogICAgICAgICAgICBteUNvbmZpZyB7XAogICAgICAgICAgICAgICAgc3RvcmVGaWxlIGZpbGUoUkVMRUFTRV9TVE9SRV9GSUxFKVwKICAgICAgICAgICAgICAgIHN0b3JlUGFzc3dvcmQgUkVMRUFTRV9TVE9SRV9QQVNTV09SRFwKICAgICAgICAgICAgICAgIGtleUFsaWFzIFJFTEVBU0VfS0VZX0FMSUFTXAogICAgICAgICAgICAgICAga2V5UGFzc3dvcmQgUkVMRUFTRV9LRVlfUEFTU1dPUkRcCiAgICAgICAgICAgICAgICB2MVNpZ25pbmdFbmFibGVkIHRydWVcCiAgICAgICAgICAgICAgICB2MlNpZ25pbmdFbmFibGVkIHRydWVcCiAgICAgICAgICAgICAgICBlbmFibGVWM1NpZ25pbmcgPSB0cnVlXAogICAgICAgICAgICAgICAgZW5hYmxlVjRTaWduaW5nID0gdHJ1ZVwKICAgICAgICAgICAgfVwKICAgICAgICB9XAogICAgfVwKXA=='
+          signingConfig='ICAgICAgICAgICAgaWYgKHByb2plY3QuaGFzUHJvcGVydHkoIlJFTEVBU0VfU1RPUkVfRklMRSIpKSB7XAogICAgICAgICAgICAgICAgc2lnbmluZ0NvbmZpZyBzaWduaW5nQ29uZmlncy5teUNvbmZpZ1wKICAgICAgICAgICAgfVwK'
+          signingConfigs="$(echo "$signingConfigs" | base64 -d)"
+          signingConfig="$(echo "$signingConfig" | base64 -d)"
+          sed -i -e "/defaultConfig {/i\\$signingConfigs " -e "/release {/a\\$signingConfig " app/build.gradle
+          cp -f .github/workflows/TVBoxOSC.jks app/TVBoxOSC.jks
+          printf '\nRELEASE_STORE_FILE=./TVBoxOSC.jks\nRELEASE_KEY_ALIAS=TVBoxOSC\nRELEASE_STORE_PASSWORD=TVBoxOSC\nRELEASE_KEY_PASSWORD=TVBoxOSC\n' >> gradle.properties
+          grep -n "signingConfig\|RELEASE_STORE" app/build.gradle gradle.properties | head
+
+      - name: Assemble java64Release
+        id: assemble
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:assembleJava64Release --no-daemon --stacktrace 2>&1 | tee .gradle-log.txt
+        continue-on-error: true
+
+      - name: Result
+        run: |
+          if [ "${{ steps.assemble.outcome }}" = "success" ]; then
+            echo "::notice title=GRADLE_BUILD=PASS::java64Release assembled; APK:"
+            find app -name '*.apk' -print
+          else
+            echo "::error title=GRADLE_BUILD=FAIL::see annotations"
+            echo "---- What went wrong ----"
+            grep -n -A25 "What went wrong" .gradle-log.txt | head -30 || true
+            grep -nE "error:|FAILURE:|Could not|Execution failed" .gradle-log.txt | tail -15 || true
+          fi
